@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { Helmet } from 'react-helmet';
 import { toast } from 'sonner';
@@ -9,10 +9,9 @@ import { Badge } from '@/components/shop/Badge';
 import { Modal } from '@/components/shop/Modal';
 import { Confirm } from '@/components/shop/Confirm';
 import { Field } from '@/components/shop/Field';
-import { SearchSelect } from '@/components/shop/SearchSelect';
+import { DebtTransferModal } from '@/components/shop/DebtTransferModal';
 import { PrintPortal } from '@/components/shop/PrintPortal';
 import { usePrint } from '@/hooks/usePrint';
-import { useDebounce } from '@/hooks/useDebounce';
 import * as customersApi from '@/services/api/customers';
 import * as salesApi from '@/services/api/sales';
 import * as customerPaymentsApi from '@/services/api/customerPayments';
@@ -92,6 +91,8 @@ export function CustomerDetailsPage() {
   const [confirmingLoan, setConfirmingLoan] = useState(false);
   const [submittingLoan, setSubmittingLoan] = useState(false);
   const [loanIdemKey, setLoanIdemKey] = useState('');
+  // 'to_customer' (سلفة للعميل) | 'from_customer' (سلفة من العميل) — same section, same API.
+  const [loanType, setLoanType] = useState('to_customer');
   const [deleteLoanTarget, setDeleteLoanTarget] = useState(null);
   const [deletingLoan, setDeletingLoan] = useState(false);
   const [loans, setLoans] = useState([]);
@@ -106,44 +107,9 @@ export function CustomerDetailsPage() {
   const [obReason, setObReason] = useState('');
   const [submittingOb, setSubmittingOb] = useState(false);
 
-  // Debt transfer to another customer: 'form' -> 'confirm'. The destination is
-  // searched on the server as the person types (same pattern as POS's
-  // customer picker) instead of loading one fixed batch of customers.
+  // Debt transfer (to another customer or to a supplier) — the dialog itself,
+  // its search and its submit live in the shared DebtTransferModal.
   const [showTransferModal, setShowTransferModal] = useState(false);
-  const [transferStep, setTransferStep] = useState('form');
-  const [transferAmountText, setTransferAmountText] = useState('');
-  const [transferNote, setTransferNote] = useState('');
-  const [transferToId, setTransferToId] = useState('');
-  const [transferTargets, setTransferTargets] = useState([]);
-  const [transferSearch, setTransferSearch] = useState('');
-  const [transferSearching, setTransferSearching] = useState(false);
-  const [transferIdemKey, setTransferIdemKey] = useState('');
-  const [submittingTransfer, setSubmittingTransfer] = useState(false);
-  const debouncedTransferSearch = useDebounce(transferSearch);
-  // Read inside the search effect without being a dependency of it — picking
-  // a destination alone must never trigger a new search (same reason as
-  // PosPage.jsx's customerIdRef).
-  const transferToIdRef = useRef(transferToId);
-  transferToIdRef.current = transferToId;
-
-  useEffect(() => {
-    if (!showTransferModal) return undefined;
-    let cancelled = false;
-    setTransferSearching(true);
-    customersApi.listCustomers({ search: debouncedTransferSearch, limit: 50 })
-      .then((res) => {
-        if (cancelled) return;
-        setTransferTargets((prev) => {
-          const selectedId = transferToIdRef.current;
-          if (!selectedId || res.data.some((c) => c._id === selectedId)) return res.data;
-          const keep = prev.find((c) => c._id === selectedId);
-          return keep ? [keep, ...res.data] : res.data;
-        });
-      })
-      .catch((err) => { if (!cancelled) toast.error(err.message || 'تعذر تحميل العملاء'); })
-      .finally(() => { if (!cancelled) setTransferSearching(false); });
-    return () => { cancelled = true; };
-  }, [showTransferModal, debouncedTransferSearch]);
 
   // Returns flow: 'pick-invoice' -> 'pick-items' -> 'confirm'
   const [showReturnModal, setShowReturnModal] = useState(false);
@@ -214,26 +180,21 @@ export function CustomerDetailsPage() {
   const payoutValid = payoutAmount > 0 && !payoutExceedsCreditOwed;
   const newCreditOwedPreview = Math.max(0, (t.creditOwed || 0) - Math.min(payoutAmount, t.creditOwed || 0));
 
-  // Loan preview — unconditional (see customerLoan.service.js): always adds
-  // to remaining, whatever the balance was before (debt, zero, or credit
-  // owed to the customer). `raw` reconstructs the signed balance from the
-  // two floored display figures (remaining >= 0, creditOwed >= 0, only one
-  // of them ever non-zero) the same way the backend keeps them internally.
+  // Loan/advance preview (see customerLoan.service.js) — unconditional in
+  // both directions. 'to_customer' adds to what the customer owes,
+  // 'from_customer' subtracts (past zero it becomes a credit owed to them).
+  // `raw` reconstructs the signed balance from the two floored display
+  // figures (remaining >= 0, creditOwed >= 0, only one of them ever
+  // non-zero) the same way the backend keeps them internally.
   const loanAmount = decimalTextToNumber(loanAmountText);
   const loanValid = loanAmount > 0;
-  const loanRawAfter = (t.remaining - (t.creditOwed || 0)) + loanAmount;
+  const isAdvanceFrom = loanType === 'from_customer';
+  const loanRawAfter = (t.remaining - (t.creditOwed || 0)) + (isAdvanceFrom ? -loanAmount : loanAmount);
   const loanRemainingPreview = Math.max(0, loanRawAfter);
   const loanCreditOwedPreview = Math.max(0, -loanRawAfter);
-
-  // Debt transfer preview — a convenience for the person only; the server
-  // re-checks every rule (see customerDebtTransfer.service.js).
-  const transferAmount = decimalTextToNumber(transferAmountText);
-  const transferTarget = transferTargets.find((c) => c._id === transferToId) || null;
-  const transferTargetRemaining = transferTarget?.totals?.remaining || 0;
-  const transferTargetCreditOwed = transferTarget?.totals?.creditOwed || 0;
-  const transferExceedsRemaining = transferAmount > t.remaining;
-  const transferValid = !!transferToId && transferAmount > 0 && !transferExceedsRemaining && transferTargetCreditOwed <= 0;
-  const transferSourceAfter = Math.max(0, t.remaining - Math.min(transferAmount, t.remaining));
+  // Signed snapshot (`balanceAfter`) -> text. Legacy records are always >= 0.
+  const fmtSignedBalance = (v) => (v < 0 ? `- ${fmtMoney(-v)} (مستحق له)` : fmtMoney(v));
+  const loanTypeLabel = (ln) => (ln.type === 'from_customer' ? 'سلفة من العميل' : 'سلفة للعميل');
 
   const openPaymentModal = () => {
     setPaymentAmountText('');
@@ -264,6 +225,7 @@ export function CustomerDetailsPage() {
   };
 
   const openLoanModal = () => {
+    setLoanType('to_customer');
     setLoanAmountText('');
     setLoanNote('');
     setConfirmingLoan(false);
@@ -282,16 +244,16 @@ export function CustomerDetailsPage() {
     setSubmittingLoan(true);
     try {
       await customerLoansApi.createCustomerLoan({
-        customerId: id, amount: loanAmount, note: loanNote, idempotencyKey: loanIdemKey,
+        customerId: id, amount: loanAmount, note: loanNote, idempotencyKey: loanIdemKey, type: loanType,
       });
-      toast.success('تم صرف السلفة للعميل، وتم خصمها من الصندوق');
+      toast.success(isAdvanceFrom ? 'تم تسجيل السلفة من العميل، وتمت إضافتها للصندوق' : 'تم صرف السلفة للعميل، وتم خصمها من الصندوق');
       setShowLoanModal(false);
       setConfirmingLoan(false);
       setLoanAmountText('');
       setLoanNote('');
       await load(); // refresh totals + loans from the server
     } catch (err) {
-      toast.error(err.message || 'تعذر صرف السلفة');
+      toast.error(err.message || 'تعذر تسجيل السلفة');
       setConfirmingLoan(false); // back to the input step so they can adjust and retry
     } finally {
       setSubmittingLoan(false);
@@ -303,7 +265,7 @@ export function CustomerDetailsPage() {
     setDeletingLoan(true);
     try {
       await customerLoansApi.deleteCustomerLoan(deleteLoanTarget._id);
-      toast.success('تم حذف السلفة، ورجع المبلغ لرصيد الصندوق');
+      toast.success(deleteLoanTarget.type === 'from_customer' ? 'تم حذف السلفة، وتم خصم المبلغ من رصيد الصندوق' : 'تم حذف السلفة، ورجع المبلغ لرصيد الصندوق');
       setDeleteLoanTarget(null);
       await load(); // refresh totals + loans from the server
     } catch (err) {
@@ -380,41 +342,7 @@ export function CustomerDetailsPage() {
     }
   };
 
-  const openTransferModal = () => {
-    setTransferStep('form');
-    setTransferAmountText('');
-    setTransferNote('');
-    setTransferToId('');
-    setTransferTargets([]);
-    setTransferSearch('');
-    setTransferIdemKey(newIdempotencyKey());
-    setShowTransferModal(true);
-  };
-  const closeTransferModal = () => {
-    if (submittingTransfer) return;
-    setShowTransferModal(false);
-  };
-
-  const submitTransfer = async () => {
-    setSubmittingTransfer(true);
-    try {
-      await customerDebtTransfersApi.createCustomerDebtTransfer({
-        fromCustomerId: id,
-        toCustomerId: transferToId,
-        amount: transferAmount,
-        note: transferNote,
-        idempotencyKey: transferIdemKey,
-      });
-      toast.success('تم نقل المديونية بنجاح');
-      setShowTransferModal(false);
-      await load(); // refresh totals + transfers from the server
-    } catch (err) {
-      toast.error(err.message || 'تعذر نقل المديونية');
-      setTransferStep('form'); // back to the input step so they can adjust and retry
-    } finally {
-      setSubmittingTransfer(false);
-    }
-  };
+  const openTransferModal = () => setShowTransferModal(true);
 
   const openObModal = () => {
     setObStep('form');
@@ -549,10 +477,10 @@ export function CustomerDetailsPage() {
             )}
             <button
               onClick={openLoanModal}
-              title="صرف سلفة للعميل من الصندوق — بغض النظر عن رصيده الحالي"
+              title="سلفة العميل — سلفة للعميل (نصرف له) أو سلفة من العميل (يدفع لنا مقدمًا)"
               className={`${btnOutline} !h-9`}
             >
-              <HandCoins size={15} /> سلفة للعميل
+              <HandCoins size={15} /> سلفة العميل
             </button>
             <button
               onClick={openReturnModal}
@@ -568,7 +496,7 @@ export function CustomerDetailsPage() {
             <button
               onClick={openTransferModal}
               disabled={t.remaining <= 0}
-              title={t.remaining <= 0 ? 'لا توجد مديونية على هذا العميل لنقلها' : 'نقل جزء من المديونية أو كلها إلى عميل آخر (مش سداد ومش بيأثر على الصندوق)'}
+              title={t.remaining <= 0 ? 'لا توجد مديونية على هذا العميل لنقلها' : 'نقل جزء من المديونية أو كلها إلى عميل آخر أو مورد (مش سداد ومش بيأثر على الصندوق)'}
               className={`${btnOutline} !h-9`}
             >
               <ArrowLeftRight size={15} /> نقل مديونية
@@ -583,7 +511,7 @@ export function CustomerDetailsPage() {
           </div>
         </div>
 
-        <div className={`mt-5 grid grid-cols-2 gap-3 ${t.creditOwed > 0 ? 'sm:grid-cols-6' : t.returned > 0 ? 'sm:grid-cols-5' : 'sm:grid-cols-4'} ${t.openingBalance?.amount > 0 || t.settlementsGiven > 0 || t.transferredIn > 0 || t.transferredOut > 0 || t.loansGiven > 0 ? '!grid-cols-3 sm:!grid-cols-7' : ''}`}>
+        <div className={`mt-5 grid grid-cols-2 gap-3 ${t.creditOwed > 0 ? 'sm:grid-cols-6' : t.returned > 0 ? 'sm:grid-cols-5' : 'sm:grid-cols-4'} ${t.openingBalance?.amount > 0 || t.settlementsGiven > 0 || t.transferredIn > 0 || t.transferredOut > 0 || t.loansGiven > 0 || t.advancesReceived > 0 ? '!grid-cols-3 sm:!grid-cols-7' : ''}`}>
           {t.openingBalance?.amount > 0 && (
             <div className="rounded-lg bg-blue-50 p-3" title="رصيد منقول من الدفاتر قبل استخدام النظام">
               <div className="text-xs text-muted-foreground">
@@ -607,13 +535,13 @@ export function CustomerDetailsPage() {
             </div>
           )}
           {t.transferredIn > 0 && (
-            <div className="rounded-lg bg-violet-50 p-3" title="مديونية اتنقلت لهذا العميل من عميل آخر — مش فاتورة ومش سداد">
+            <div className="rounded-lg bg-violet-50 p-3" title="مديونية اتنقلت لهذا العميل من عميل أو مورد آخر — مش فاتورة ومش سداد">
               <div className="text-xs text-muted-foreground">مديونية منقولة إليه</div>
               <div className="mt-1 text-lg font-bold text-violet-700">{fmtMoney(t.transferredIn)}</div>
             </div>
           )}
           {t.transferredOut > 0 && (
-            <div className="rounded-lg bg-violet-50 p-3" title="مديونية اتنقلت من هذا العميل لعميل آخر — مش سداد ومدخلتش الصندوق">
+            <div className="rounded-lg bg-violet-50 p-3" title="مديونية اتنقلت من هذا العميل لعميل أو مورد آخر — مش سداد ومدخلتش الصندوق">
               <div className="text-xs text-muted-foreground">مديونية منقولة منه</div>
               <div className="mt-1 text-lg font-bold text-violet-700">{fmtMoney(t.transferredOut)}</div>
             </div>
@@ -622,6 +550,12 @@ export function CustomerDetailsPage() {
             <div className="rounded-lg bg-orange-50 p-3" title="سلف صُرفت له فعليًا من الصندوق — بتزوّد المستحق عليه">
               <div className="text-xs text-muted-foreground">سلف مصروفة له</div>
               <div className="mt-1 text-lg font-bold text-orange-700">{fmtMoney(t.loansGiven)}</div>
+            </div>
+          )}
+          {t.advancesReceived > 0 && (
+            <div className="rounded-lg bg-teal-50 p-3" title="سلف دفعها العميل مقدمًا وتم إدخالها للصندوق — بتنقّص المستحق عليه">
+              <div className="text-xs text-muted-foreground">سلف مستلمة منه</div>
+              <div className="mt-1 text-lg font-bold text-teal-700">{fmtMoney(t.advancesReceived)}</div>
             </div>
           )}
           {t.returned > 0 && (
@@ -758,18 +692,21 @@ export function CustomerDetailsPage() {
         </div>
       )}
 
-      {/* Loan history — cash handed to the customer as an unconditional
-          advance (see customerLoan.service.js). Distinct from the payout
-          table above: a loan is never tied to a creditOwed balance. */}
+      {/* Loan/advance history — both directions of "سلفة العميل" (see
+          customerLoan.service.js): cash handed TO the customer, or paid
+          FROM the customer ahead. Distinct from the payout table above: it
+          is never tied to a creditOwed balance. Records without a `type`
+          (created before it existed) are 'to_customer'. */}
       {loans.length > 0 && (
         <div className="overflow-x-auto rounded-xl border border-border bg-card shadow-sm">
           <div className="border-b border-border px-4 py-3">
-            <h3 className="text-sm font-semibold text-foreground">سجل السلف</h3>
+            <h3 className="text-sm font-semibold text-foreground">سجل سلف العميل</h3>
           </div>
           <table className="w-full text-start">
             <thead>
               <tr className="border-b border-border bg-muted/30">
                 <th className={thCls}>التاريخ والوقت</th>
+                <th className={thCls}>النوع</th>
                 <th className={thCls}>مبلغ السلفة</th>
                 <th className={thCls}>المتبقي بعد السلفة</th>
                 <th className={thCls}>ملاحظة</th>
@@ -780,8 +717,13 @@ export function CustomerDetailsPage() {
               {loans.map((ln) => (
                 <tr key={ln._id} className="border-b border-border last:border-0 hover:bg-muted/30">
                   <td className={`${tdCls} text-muted-foreground`}>{fmtDateTime(ln.date)}</td>
-                  <td className={`${tdCls} font-mono font-semibold text-orange-600`}>{fmtMoney(ln.amount)}</td>
-                  <td className={`${tdCls} font-mono`}>{fmtMoney(ln.balanceAfter)}</td>
+                  <td className={tdCls}>
+                    <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${ln.type === 'from_customer' ? 'bg-teal-50 text-teal-700' : 'bg-orange-50 text-orange-700'}`}>
+                      {loanTypeLabel(ln)}
+                    </span>
+                  </td>
+                  <td className={`${tdCls} font-mono font-semibold ${ln.type === 'from_customer' ? 'text-teal-600' : 'text-orange-600'}`}>{ln.type === 'from_customer' ? '−' : '+'} {fmtMoney(ln.amount)}</td>
+                  <td className={`${tdCls} font-mono`}>{fmtSignedBalance(ln.balanceAfter)}</td>
                   <td className={`${tdCls} text-muted-foreground`}>{ln.note || '—'}</td>
                   <td className={`${tdCls} text-end`}>
                     <button
@@ -826,8 +768,8 @@ export function CustomerDetailsPage() {
                     <td className={`${tdCls} text-muted-foreground`}>{fmtDateTime(tr.date)}</td>
                     <td className={tdCls}>
                       {isOut
-                        ? <>منقولة إلى <b className="text-foreground">{tr.toName}</b></>
-                        : <>منقولة من <b className="text-foreground">{tr.fromName}</b></>}
+                        ? <>منقولة إلى <b className="text-foreground">{tr.toName}</b>{tr.toType === 'supplier' && <span className="text-muted-foreground"> (مورد)</span>}</>
+                        : <>منقولة من <b className="text-foreground">{tr.fromName}</b>{tr.fromType === 'supplier' && <span className="text-muted-foreground"> (مورد)</span>}</>}
                     </td>
                     <td className={`${tdCls} font-mono font-semibold ${isOut ? 'text-emerald-600' : 'text-violet-700'}`}>
                       {isOut ? '−' : '+'} {fmtMoney(tr.amount)}
@@ -1125,14 +1067,38 @@ export function CustomerDetailsPage() {
         )}
       </Modal>
 
-      {/* Customer loan — unconditional cash advance from the cashbox (see
-          customerLoan.service.js). Always increases remaining, regardless
-          of the customer's balance beforehand (debt, zero, or credit owed). */}
-      <Modal open={showLoanModal} onClose={closeLoanModal} title="سلفة للعميل">
+      {/* سلفة العميل — one modal, two directions (see customerLoan.service.js):
+          'to_customer'  : cash leaves the cashbox, the customer owes more.
+          'from_customer': cash enters the cashbox, the customer owes less
+                           (past zero => credit owed to them).
+          Both are unconditional w.r.t. the customer's current balance. */}
+      <Modal open={showLoanModal} onClose={closeLoanModal} title="سلفة العميل">
         {!confirmingLoan ? (
           <div className="grid gap-4">
+            <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="نوع السلفة">
+              {[
+                { value: 'to_customer', label: 'سلفة للعميل', hint: 'نصرف له من الصندوق' },
+                { value: 'from_customer', label: 'سلفة من العميل', hint: 'يدفع لنا مقدمًا' },
+              ].map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={loanType === opt.value}
+                  data-testid={`loan-type-${opt.value}`}
+                  onClick={() => setLoanType(opt.value)}
+                  className={`rounded-lg border p-3 text-start transition-colors ${loanType === opt.value ? 'border-primary bg-primary/5 ring-1 ring-primary' : 'border-border hover:bg-muted/40'}`}
+                >
+                  <div className="text-sm font-semibold text-foreground">{opt.label}</div>
+                  <div className="mt-0.5 text-xs text-muted-foreground">{opt.hint}</div>
+                </button>
+              ))}
+            </div>
+
             <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-              السلفة دي بتتصرف فعليًا من الصندوق دلوقتي، وبتتضاف للمستحق على العميل — بغض النظر عن رصيده الحالي.
+              {isAdvanceFrom
+                ? 'العميل بيدفع لنا المبلغ ده دلوقتي، وبيدخل الصندوق، وبيتخصم من المستحق عليه — ولو زاد عن المستحق يبقى له رصيد دائن عندنا.'
+                : 'السلفة دي بتتصرف فعليًا من الصندوق دلوقتي، وبتتضاف للمستحق على العميل — بغض النظر عن رصيده الحالي.'}
             </div>
 
             <div className="rounded-lg bg-muted/40 p-3 text-sm">
@@ -1148,6 +1114,7 @@ export function CustomerDetailsPage() {
                 inputMode="decimal"
                 autoComplete="off"
                 autoFocus
+                data-testid="loan-amount"
                 className={`${inp} font-mono`}
                 value={loanAmountText}
                 onChange={(e) => setLoanAmountText(sanitizeDecimalText(e.target.value))}
@@ -1162,7 +1129,7 @@ export function CustomerDetailsPage() {
                 className={inp}
                 value={loanNote}
                 onChange={(e) => setLoanNote(e.target.value)}
-                placeholder="مثلاً: سلفة شخصية"
+                placeholder={isAdvanceFrom ? 'مثلاً: دفعة مقدمة' : 'مثلاً: سلفة شخصية'}
               />
             </Field>
 
@@ -1170,7 +1137,7 @@ export function CustomerDetailsPage() {
               <div className="rounded-lg border border-border bg-muted/20 p-3 text-sm">
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">المتبقي الجديد بعد السلفة</span>
-                  <b className="font-mono text-primary">
+                  <b className="font-mono text-primary" data-testid="loan-preview">
                     {loanCreditOwedPreview > 0 ? `- ${fmtMoney(loanCreditOwedPreview)} (مستحق له)` : fmtMoney(loanRemainingPreview)}
                   </b>
                 </div>
@@ -1187,12 +1154,15 @@ export function CustomerDetailsPage() {
         ) : (
           <div className="grid gap-5">
             <div className="flex items-start gap-3">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-orange-50">
-                <HandCoins size={16} className="text-orange-600" />
+              <div className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${isAdvanceFrom ? 'bg-teal-50' : 'bg-orange-50'}`}>
+                <HandCoins size={16} className={isAdvanceFrom ? 'text-teal-600' : 'text-orange-600'} />
               </div>
               <p className="text-sm leading-relaxed text-muted-foreground">
-                هل تريد صرف سلفة بقيمة <b className="font-mono text-foreground">{fmtMoney(loanAmount)}</b> للعميل{' '}
-                <b className="text-foreground">{customer.name}</b> من الصندوق؟
+                {isAdvanceFrom ? 'هل تريد تسجيل سلفة بقيمة ' : 'هل تريد صرف سلفة بقيمة '}
+                <b className="font-mono text-foreground">{fmtMoney(loanAmount)}</b>
+                {isAdvanceFrom ? ' مستلمة من العميل ' : ' للعميل '}
+                <b className="text-foreground">{customer.name}</b>
+                {isAdvanceFrom ? '؟ هتدخل الصندوق.' : ' من الصندوق؟'}
                 <br />
                 سيصبح المتبقي عليه{' '}
                 <b className="font-mono text-foreground">
@@ -1202,8 +1172,8 @@ export function CustomerDetailsPage() {
             </div>
             <div className="flex justify-end gap-2">
               <button className={btnOutline} onClick={() => setConfirmingLoan(false)} disabled={submittingLoan}>رجوع</button>
-              <button className={btn} onClick={submitLoan} disabled={submittingLoan}>
-                {submittingLoan && <Loader2 size={14} className="animate-spin" />} تأكيد صرف السلفة
+              <button className={btn} onClick={submitLoan} disabled={submittingLoan} data-testid="loan-confirm">
+                {submittingLoan && <Loader2 size={14} className="animate-spin" />} {isAdvanceFrom ? 'تأكيد استلام السلفة' : 'تأكيد صرف السلفة'}
               </button>
             </div>
           </div>
@@ -1211,123 +1181,14 @@ export function CustomerDetailsPage() {
       </Modal>
 
       {/* Debt transfer — moves part or all of this customer's debt to another
-          customer. Not a payment: nothing enters or leaves the cashbox. The
-          server re-validates every rule; the checks here are only a preview. */}
-      <Modal open={showTransferModal} onClose={closeTransferModal} title="نقل مديونية إلى عميل آخر">
-        {transferStep === 'form' ? (
-          <div className="grid gap-4">
-            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-              ده نقل مديونية بس — مش سداد ومش تحصيل ومش هيدخل أو يخرج أي فلوس من الصندوق، والفواتير القديمة مش هتتغير.
-            </div>
-
-            <div className="rounded-lg bg-muted/40 p-3 text-sm">
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">المتاح للنقل من {customer.name}</span>
-                <b className="font-mono text-destructive">{fmtMoney(t.remaining)}</b>
-              </div>
-            </div>
-
-            <Field label="العميل المستلم للمديونية">
-              <SearchSelect
-                value={transferToId}
-                onChange={setTransferToId}
-                options={transferTargets
-                  .filter((c) => c._id !== id)
-                  .map((c) => ({ id: c._id, label: c.name, sublabel: c.phone }))}
-                placeholder="اختر العميل..."
-                searchPlaceholder="ابحث بالاسم أو الهاتف..."
-                emptyText="لا يوجد عملاء مطابقون"
-                onQueryChange={setTransferSearch}
-                searching={transferSearching}
-                clearable={false}
-              />
-              {transferTargetCreditOwed > 0 && (
-                <p className="mt-1 text-xs font-semibold text-destructive">
-                  العميل ده له رصيد مستحق عند المحل ({fmtMoney(transferTargetCreditOwed)}) — مينفعش النقل إليه قبل تسوية رصيده.
-                </p>
-              )}
-            </Field>
-
-            <Field label="المبلغ المنقول">
-              <input
-                type="text"
-                inputMode="decimal"
-                autoComplete="off"
-                className={`${inp} font-mono`}
-                value={transferAmountText}
-                onChange={(e) => setTransferAmountText(sanitizeDecimalText(e.target.value))}
-                placeholder="0"
-              />
-              {transferExceedsRemaining && (
-                <p className="mt-1 text-xs font-semibold text-destructive">المبلغ أكبر من المديونية المتاحة على العميل</p>
-              )}
-              {t.remaining > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setTransferAmountText(String(t.remaining))}
-                  className="mt-1 text-xs font-semibold text-primary hover:underline"
-                >
-                  نقل كل المديونية ({fmtMoney(t.remaining)})
-                </button>
-              )}
-            </Field>
-
-            <Field label="ملاحظة (اختياري)">
-              <input
-                type="text"
-                autoComplete="off"
-                className={inp}
-                value={transferNote}
-                onChange={(e) => setTransferNote(e.target.value)}
-                placeholder="مثلاً: اتفاق بين العميلين"
-              />
-            </Field>
-
-            {transferAmount > 0 && transferTarget && (
-              <div className="rounded-lg border border-border bg-muted/20 p-3 text-sm">
-                <div className="flex justify-between py-0.5">
-                  <span className="text-muted-foreground">{customer.name} بعد النقل</span>
-                  <b className="font-mono text-primary">{fmtMoney(transferSourceAfter)}</b>
-                </div>
-                <div className="flex justify-between py-0.5">
-                  <span className="text-muted-foreground">{transferTarget.name} بعد النقل</span>
-                  <b className="font-mono text-primary">{fmtMoney(transferTargetRemaining + transferAmount)}</b>
-                </div>
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2">
-              <button className={btnOutline} onClick={closeTransferModal}>إلغاء</button>
-              <button className={btn} disabled={!transferValid} onClick={() => setTransferStep('confirm')}>
-                متابعة
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="grid gap-5">
-            <div className="flex items-start gap-3">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-violet-50">
-                <ArrowLeftRight size={16} className="text-violet-600" />
-              </div>
-              <p className="text-sm leading-relaxed text-muted-foreground">
-                هل تريد نقل مديونية بقيمة <b className="font-mono text-foreground">{fmtMoney(transferAmount)}</b> من{' '}
-                <b className="text-foreground">{customer.name}</b> إلى <b className="text-foreground">{transferTarget?.name}</b>؟
-                <br />
-                سيصبح المتبقي على {customer.name} <b className="font-mono text-foreground">{fmtMoney(transferSourceAfter)}</b>،
-                وعلى {transferTarget?.name} <b className="font-mono text-foreground">{fmtMoney(transferTargetRemaining + transferAmount)}</b>.
-                <br />
-                العملية مش سداد ومش هتأثر على الصندوق، وهتتسجل بشكل دائم (مش بتتحذف — التصحيح بنقل عكسي).
-              </p>
-            </div>
-            <div className="flex justify-end gap-2">
-              <button className={btnOutline} onClick={() => setTransferStep('form')} disabled={submittingTransfer}>رجوع</button>
-              <button className={btn} onClick={submitTransfer} disabled={submittingTransfer}>
-                {submittingTransfer && <Loader2 size={14} className="animate-spin" />} تأكيد النقل
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+          customer or to a supplier. Not a payment: nothing enters or leaves
+          the cashbox. The server re-validates every rule. */}
+      <DebtTransferModal
+        open={showTransferModal}
+        onClose={() => setShowTransferModal(false)}
+        source={{ type: 'customer', id, name: customer.name, available: t.remaining }}
+        onDone={load}
+      />
 
       {/* Return flow modal: pick invoice -> pick quantities per product -> confirm */}
       <Modal open={showReturnModal} onClose={closeReturnModal} title="تسجيل مرتجع" wide={returnStep !== 'pick-invoice'}>
@@ -1586,11 +1447,12 @@ export function CustomerDetailsPage() {
 
             {loans.length > 0 && (
               <>
-                <h2 className="mb-2 mt-6 text-base font-bold">سجل السلف</h2>
+                <h2 className="mb-2 mt-6 text-base font-bold">سجل سلف العميل</h2>
                 <table className="w-full border-collapse text-sm">
                   <thead>
                     <tr className="border-b border-black/20">
                       <th className="p-2 text-start">التاريخ والوقت</th>
+                      <th className="p-2 text-start">النوع</th>
                       <th className="p-2 text-start">مبلغ السلفة</th>
                       <th className="p-2 text-start">المتبقي بعد السلفة</th>
                     </tr>
@@ -1599,8 +1461,9 @@ export function CustomerDetailsPage() {
                     {loans.map((ln) => (
                       <tr key={ln._id} className="border-b border-black/10">
                         <td className="p-2">{fmtDateTime(ln.date)}</td>
-                        <td className="p-2 font-mono">{fmtMoney(ln.amount)}</td>
-                        <td className="p-2 font-mono">{fmtMoney(ln.balanceAfter)}</td>
+                        <td className="p-2">{loanTypeLabel(ln)}</td>
+                        <td className="p-2 font-mono">{ln.type === 'from_customer' ? '−' : '+'} {fmtMoney(ln.amount)}</td>
+                        <td className="p-2 font-mono">{fmtSignedBalance(ln.balanceAfter)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -1626,7 +1489,7 @@ export function CustomerDetailsPage() {
                       return (
                         <tr key={tr._id} className="border-b border-black/10">
                           <td className="p-2">{fmtDateTime(tr.date)}</td>
-                          <td className="p-2">{isOut ? `منقولة إلى ${tr.toName}` : `منقولة من ${tr.fromName}`}</td>
+                          <td className="p-2">{isOut ? `منقولة إلى ${tr.toName}${tr.toType === 'supplier' ? ' (مورد)' : ''}` : `منقولة من ${tr.fromName}${tr.fromType === 'supplier' ? ' (مورد)' : ''}`}</td>
                           <td className="p-2 font-mono">{isOut ? '−' : '+'} {fmtMoney(tr.amount)}</td>
                           <td className="p-2 font-mono">{fmtMoney(isOut ? tr.fromBalanceAfter : tr.toBalanceAfter)}</td>
                         </tr>
@@ -1644,6 +1507,7 @@ export function CustomerDetailsPage() {
               {t.transferredIn > 0 && <span>مديونية منقولة إليه: {fmtMoney(t.transferredIn)}</span>}
               {t.transferredOut > 0 && <span>مديونية منقولة منه: {fmtMoney(t.transferredOut)}</span>}
               {t.loansGiven > 0 && <span>سلف مصروفة له: {fmtMoney(t.loansGiven)}</span>}
+              {t.advancesReceived > 0 && <span>سلف مستلمة منه: {fmtMoney(t.advancesReceived)}</span>}
               <span>المتبقي: {fmtMoney(t.remaining)}</span>
               {t.creditOwed > 0 && <span>المستحق للعميل: {fmtMoney(t.creditOwed)}</span>}
             </div>
@@ -1670,7 +1534,9 @@ export function CustomerDetailsPage() {
         open={!!deleteLoanTarget}
         onClose={() => { if (!deletingLoan) setDeleteLoanTarget(null); }}
         title="حذف سلفة"
-        description={`هل أنت متأكد من حذف سلفة بقيمة ${fmtMoney(deleteLoanTarget?.amount || 0)}؟ سيرجع المبلغ لرصيد الصندوق. لو الحذف هيخلي رصيد العميل يدخل بالسالب، النظام هيرفض العملية.`}
+        description={deleteLoanTarget?.type === 'from_customer'
+          ? `هل أنت متأكد من حذف سلفة مستلمة من العميل بقيمة ${fmtMoney(deleteLoanTarget?.amount || 0)}؟ سيتم خصم المبلغ من الصندوق ويرتفع المستحق على العميل بنفس القيمة. لو الفلوس اتصرفت أو اتدفع للعميل مستحق بعدها، النظام هيرفض العملية.`
+          : `هل أنت متأكد من حذف سلفة بقيمة ${fmtMoney(deleteLoanTarget?.amount || 0)}؟ سيرجع المبلغ لرصيد الصندوق. لو الحذف هيخلي رصيد العميل يدخل بالسالب، النظام هيرفض العملية.`}
         onConfirm={handleDeleteLoan}
       />
     </div>
